@@ -64,6 +64,9 @@ export const api = {
     avg_density?: number;
     fps?: number;
     risk_level?: string;
+    selected_boxes_count?: number;
+    total_boxes?: number;
+    is_cropped?: boolean;
   }) {
     try {
       const response = await fetch(`${API_BASE_URL}/api/detect/frame`, {

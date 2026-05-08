@@ -10,6 +10,11 @@ interface CameraMonitorBlockProps {
   cameraLabel: string;
   cameraIndex: number;
   cameras: { deviceId: string; label: string }[];
+  totalCoverageArea?: number;
+  monitoringArea?: number;
+  selectedGridBoxes?: Set<string>;
+  gridDimensions?: { rows: number; cols: number };
+  dangerStatus?: 'safe' | 'warning' | 'danger';
   onCameraChange?: (newCameraId: string) => void;
   onStatsUpdate?: (stats: { 
     density: number; 
@@ -33,6 +38,11 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
   cameraLabel,
   cameraIndex,
   cameras,
+  totalCoverageArea = 300,
+  monitoringArea = 100,
+  selectedGridBoxes = new Set(),
+  gridDimensions = { rows: 15, cols: 20 },
+  dangerStatus = 'safe',
   onCameraChange,
   onStatsUpdate,
 }) => {
@@ -44,6 +54,13 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fps, setFps] = useState(0);
+  const [detectionActive, setDetectionActive] = useState(false);
+  const [lastDetectionBoxes, setLastDetectionBoxes] = useState<Set<string>>(new Set());
+  
+  // Detection stabilization
+  const [detectionHistory, setDetectionHistory] = useState<number[]>([]);
+  const [stableCount, setStableCount] = useState(0);
+  const [lastDetectionTime, setLastDetectionTime] = useState(0);
   
   // Allow changing which camera device to use
   const [selectedCameraId, setSelectedCameraId] = useState(cameraId);
@@ -61,6 +78,37 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
   const [riskLevel, setRiskLevel] = useState<"safe" | "warning" | "danger">(
     "safe"
   );
+
+  // Comprehensive detection stabilization with debouncing
+  const stabilizeDetection = (newCount: number) => {
+    const now = Date.now();
+    const timeSinceLastDetection = now - lastDetectionTime;
+    
+    // Minimum 3 seconds between updates to prevent flickering
+    if (timeSinceLastDetection < 3000) {
+      return stableCount;
+    }
+    
+    // Add new detection to history
+    const newHistory = [...detectionHistory, newCount].slice(-10); // Keep last 10 detections
+    setDetectionHistory(newHistory);
+    
+    // Calculate weighted average for stability (more recent = more weight)
+    const weightedAverage = newHistory.reduce((sum, count, index) => {
+      const weight = (index + 1) / newHistory.length; // Newer = more weight
+      return sum + (count * weight);
+    }, 0) / newHistory.reduce((sum, _, index) => sum + ((index + 1) / newHistory.length), 0);
+    
+    // Only update if change is significant (>10% difference)
+    const percentChange = Math.abs(weightedAverage - stableCount) / Math.max(stableCount, 1);
+    if (percentChange < 0.1) {
+      return stableCount; // Ignore small fluctuations
+    }
+    
+    setStableCount(Math.round(weightedAverage));
+    setLastDetectionTime(now);
+    return Math.round(weightedAverage);
+  };
 
   // Processing state
   const processingRef = useRef(false);
@@ -137,6 +185,124 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
     }
   };
 
+  // Draw grid overlay on video
+  const drawGridOverlay = (displayCtx: CanvasRenderingContext2D, canvas: HTMLCanvasElement) => {
+    if (!selectedGridBoxes || selectedGridBoxes.size === 0) return;
+    
+    const { rows, cols } = gridDimensions;
+    const boxWidth = canvas.width / cols;
+    const boxHeight = canvas.height / rows;
+    
+    // Set grid style
+    displayCtx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+    displayCtx.lineWidth = 2;
+    displayCtx.font = '12px Arial';
+    displayCtx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    
+    // Draw grid lines
+    for (let row = 0; row <= rows; row++) {
+      const y = row * boxHeight;
+      displayCtx.beginPath();
+      displayCtx.moveTo(0, y);
+      displayCtx.lineTo(canvas.width, y);
+      displayCtx.stroke();
+    }
+    
+    for (let col = 0; col <= cols; col++) {
+      const x = col * boxWidth;
+      displayCtx.beginPath();
+      displayCtx.moveTo(x, 0);
+      displayCtx.lineTo(x, canvas.height);
+      displayCtx.stroke();
+    }
+    
+    // Highlight selected boxes
+    selectedGridBoxes.forEach(boxId => {
+      const [row, col] = boxId.split('-').map(Number);
+      const x = col * boxWidth;
+      const y = row * boxHeight;
+      
+      // Ensure boxes stay within canvas boundaries
+      const actualBoxWidth = Math.min(boxWidth - 1, canvas.width - x - 1);
+      const actualBoxHeight = Math.min(boxHeight - 1, canvas.height - y - 1);
+      
+      // Draw highlight for selected box (with padding to stay within boundaries)
+      displayCtx.fillStyle = 'rgba(59, 130, 246, 0.3)'; // Blue with transparency
+      displayCtx.fillRect(x + 0.5, y + 0.5, actualBoxWidth, actualBoxHeight);
+      
+      // Draw border for selected box (with padding to stay within boundaries)
+      displayCtx.strokeStyle = 'rgba(59, 130, 246, 0.9)'; // Bright blue
+      displayCtx.lineWidth = 2;
+      displayCtx.strokeRect(x + 0.5, y + 0.5, actualBoxWidth, actualBoxHeight);
+      
+      // Add box number (positioned inside the box)
+      displayCtx.fillStyle = 'rgba(255, 255, 255, 1)';
+      displayCtx.font = 'bold 12px Arial';
+      const textX = x + 3;
+      const textY = y + 15;
+      // Ensure text stays within box boundaries
+      if (textX < canvas.width - 20 && textY < canvas.height - 5) {
+        displayCtx.fillText(`${row}-${col}`, textX, textY);
+      }
+    });
+    
+    // Add grid info text
+    displayCtx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    displayCtx.fillRect(10, 10, 200, 30);
+    displayCtx.fillStyle = 'white';
+    displayCtx.font = '12px Arial';
+    displayCtx.fillText(`Grid: ${rows}×${cols} | Selected: ${selectedGridBoxes.size}`, 15, 30);
+  };
+
+  // Crop selected grid boxes for detection
+  const cropSelectedBoxes = (sourceCanvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D) => {
+    if (selectedGridBoxes.size === 0) return null;
+    
+    const { rows, cols } = gridDimensions;
+    const boxWidth = sourceCanvas.width / cols;
+    const boxHeight = sourceCanvas.height / rows;
+    
+    // Create a combined canvas for all selected boxes
+    const combinedCanvas = document.createElement('canvas');
+    const combinedCtx = combinedCanvas.getContext('2d');
+    if (!combinedCtx) return null;
+    
+    // Calculate combined dimensions (arrange boxes in a grid)
+    const boxCount = selectedGridBoxes.size;
+    const gridCols = Math.ceil(Math.sqrt(boxCount));
+    const gridRows = Math.ceil(boxCount / gridCols);
+    
+    combinedCanvas.width = boxWidth * gridCols;
+    combinedCanvas.height = boxHeight * gridRows;
+    
+    // Fill with black background
+    combinedCtx.fillStyle = '#000000';
+    combinedCtx.fillRect(0, 0, combinedCanvas.width, combinedCanvas.height);
+    
+    // Copy each selected box to the combined canvas
+    let index = 0;
+    selectedGridBoxes.forEach(boxId => {
+      const [row, col] = boxId.split('-').map(Number);
+      const sourceX = col * boxWidth;
+      const sourceY = row * boxHeight;
+      
+      const destCol = index % gridCols;
+      const destRow = Math.floor(index / gridCols);
+      const destX = destCol * boxWidth;
+      const destY = destRow * boxHeight;
+      
+      combinedCtx.drawImage(
+        sourceCanvas,
+        sourceX, sourceY, boxWidth, boxHeight,
+        destX, destY, boxWidth, boxHeight
+      );
+      
+      index++;
+    });
+    
+    return combinedCanvas;
+  };
+
   // Process frames continuously
   const processFrames = async () => {
     if (
@@ -148,16 +314,16 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
       return;
     }
 
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    const displayCanvas = displayCanvasRef.current;
-    const ctx = canvas.getContext("2d");
-    const displayCtx = displayCanvas.getContext("2d");
-
-    if (!ctx || !displayCtx) return;
-
     const processFrame = async () => {
-      if (!processingRef.current || video.paused || video.ended) return;
+      if (!processingRef.current) return;
+
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      const displayCanvas = displayCanvasRef.current;
+      const ctx = canvas?.getContext("2d");
+      const displayCtx = displayCanvas?.getContext("2d");
+
+      if (!ctx || !displayCtx || !video || video.paused || video.ended) return;
 
       try {
         // Set canvas size to match video
@@ -166,16 +332,31 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
         displayCanvas.width = video.videoWidth;
         displayCanvas.height = video.videoHeight;
 
-        // Draw current frame on capture canvas
+        // Draw current frame on both canvases
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-        // ALWAYS show raw video frame on display canvas (real-time preview)
         displayCtx.drawImage(video, 0, 0, displayCanvas.width, displayCanvas.height);
+        
+        // Draw grid overlay on display canvas
+        drawGridOverlay(displayCtx, displayCanvas);
 
-        // Convert canvas to base64
-        const frameData = canvas.toDataURL("image/jpeg", 0.8);
+        // Crop selected grid boxes for detection (background processing - doesn't affect video)
+        let frameData = '';
+        if (selectedGridBoxes.size > 0) {
+          const croppedCanvas = cropSelectedBoxes(canvas, ctx);
+          if (croppedCanvas) {
+            frameData = croppedCanvas.toDataURL("image/jpeg", 0.8);
+            // Set detection active and track which boxes are being processed
+            setDetectionActive(true);
+            setLastDetectionBoxes(new Set(selectedGridBoxes));
+          }
+        } else {
+          // Fallback to full frame if no boxes selected
+          frameData = canvas.toDataURL("image/jpeg", 0.8);
+          setDetectionActive(false);
+          setLastDetectionBoxes(new Set());
+        }
 
-        // Send to backend for detection with current stats
+        // Send to backend for detection with current stats (background processing - no display interference)
         if (!isProcessing) {
           setIsProcessing(true);
 
@@ -186,39 +367,59 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
               avg_density: avgDensity,
               fps: fps,
               risk_level: riskLevel,
+              selected_boxes_count: selectedGridBoxes.size,
+              total_boxes: gridDimensions.rows * gridDimensions.cols,
+              is_cropped: selectedGridBoxes.size > 0,
             });
 
             if (result.status === "success") {
               const newDensity = result.density || 0;
               const newCount = result.crowd_count || 0;
 
-              // Update current stats
-              setCurrentDensity(newDensity);
-              setCurrentCount(newCount);
+              // Use stabilized detection
+              const stableCountResult = stabilizeDetection(newCount);
+              
+              // Calculate correct density: people count / monitoring area
+              const correctDensity = monitoringArea > 0 ? stableCountResult / monitoringArea : 0;
+              const stableDensity = correctDensity;
 
-              // Determine risk level using custom thresholds
+              // Update current stats with stabilized values
+              setCurrentDensity(stableDensity);
+              setCurrentCount(stableCountResult);
+
+              // Use correct density for zone calculation
+              const peoplePerSquareMeter = stableDensity;
+
+              // Determine risk level using density per square meter thresholds
               let newRiskLevel: "safe" | "warning" | "danger" = "safe";
-              if (newDensity > dangerDensityThreshold) {
+              if (peoplePerSquareMeter > 4) {
                 newRiskLevel = "danger";
-              } else if (newDensity > warningDensityThreshold) {
+              } else if (peoplePerSquareMeter > 2) {
                 newRiskLevel = "warning";
               }
               setRiskLevel(newRiskLevel);
 
-              // Update max and average
-              setMaxDensity((prev) => Math.max(prev, newDensity));
-              setAvgDensity((prev) => (prev + newDensity) / 2);
+              
+              // Update max and average with stabilized values
+              setMaxDensity((prev) => Math.max(prev, stableDensity));
+              setAvgDensity((prev) => (prev + stableDensity) / 2);
 
-              // Display annotated frame on display canvas
+              // Display annotated frame with detection boxes
               if (result.annotated_frame) {
                 const img = new Image();
                 img.onload = () => {
                   if (displayCtx) {
+                    displayCtx.fillStyle = "black";
+                    displayCtx.fillRect(0, 0, displayCanvas.width, displayCanvas.height);
                     displayCtx.drawImage(img, 0, 0, displayCanvas.width, displayCanvas.height);
+                    // Draw grid overlay on top of annotated frame
+                    drawGridOverlay(displayCtx, displayCanvas);
                   }
                 };
                 img.onerror = () => {
-                  console.error("Failed to load annotated frame");
+                  // Fallback: show raw video frame with grid
+                  displayCtx.drawImage(video, 0, 0, displayCanvas.width, displayCanvas.height);
+                  drawGridOverlay(displayCtx, displayCanvas);
                 };
                 img.src = `data:image/jpeg;base64,${result.annotated_frame}`;
               }
@@ -228,6 +429,7 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
           }
 
           setIsProcessing(false);
+          setDetectionActive(false); // Reset detection status
 
           // Update FPS
           const now = Date.now();
@@ -243,8 +445,8 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
         console.error("Frame processing error:", err);
       }
 
-      // Process next frame at ~30fps
-      setTimeout(processFrame, 33);
+      // Process next frame at ~15fps for smoother video
+      setTimeout(processFrame, 66);
     };
 
     processFrame();
@@ -273,7 +475,7 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
           </span>
         </CardTitle>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="p-4">
         {/* Video Display */}
         <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
           <video
@@ -285,6 +487,7 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
           <canvas ref={canvasRef} className="hidden" />
           <canvas ref={displayCanvasRef} className="w-full h-full" />
 
+          
           {!isCameraActive && (
             <div className="absolute inset-0 flex items-center justify-center bg-black/80">
               <div className="text-center">
@@ -378,9 +581,6 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
                 />
               </div>
             </div>
-            {/* <p className="text-xs text-blue-700 mt-2">
-              ℹ️ Edit Safe max only. Warning = Safe × 1.5, Danger = Safe × 2 (auto-calculated).
-            </p> */}
           </div>
 
           {/* Camera Selection */}
@@ -429,37 +629,7 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
           </div>
         </div>
 
-        {/* Stats */}
-        {isCameraActive && (
-          <div className={`p-4 rounded-lg border-2 ${getRiskColor(riskLevel)}`}>
-            <div className="grid grid-cols-2 gap-4 text-sm mb-4">
-              <div className="bg-white/50 p-2 rounded">
-                <p className="text-gray-600 text-xs">Crowd Count</p>
-                <p className="text-2xl font-bold text-gray-900">{currentCount}</p>
-              </div>
-              <div className="bg-white/50 p-2 rounded">
-                <p className="text-gray-600 text-xs">FPS</p>
-                <p className="text-2xl font-bold text-gray-900">{fps}</p>
-              </div>
-              <div className="bg-white/50 p-2 rounded">
-                <p className="text-gray-600 text-xs">Current Density</p>
-                <p className="text-lg font-bold text-gray-900">{currentDensity.toFixed(2)} p/m²</p>
-              </div>
-              <div className="bg-white/50 p-2 rounded">
-                <p className="text-gray-600 text-xs">Max Density</p>
-                <p className="text-lg font-bold text-gray-900">{maxDensity.toFixed(2)} p/m²</p>
-              </div>
-              <div className="bg-white/50 p-2 rounded col-span-2">
-                <p className="text-gray-600 text-xs">Average Density</p>
-                <p className="text-lg font-bold text-gray-900">{avgDensity.toFixed(2)} p/m²</p>
-              </div>
-            </div>
-            <p className="text-center font-semibold text-lg uppercase">
-              Zone: <span className={riskLevel === "danger" ? "text-red-600" : riskLevel === "warning" ? "text-yellow-600" : "text-green-600"}>{riskLevel}</span>
-            </p>
-          </div>
-        )}
-      </CardContent>
+              </CardContent>
     </Card>
   );
 };

@@ -392,6 +392,109 @@ def get_summary_stats():
         return jsonify({"error": str(e)}), 500
 
 
+# ──────────────────────────────────────────────────────────────────────
+# NEW: Area-Based Zone Scan Endpoint
+# ──────────────────────────────────────────────────────────────────────
+
+from models.area_zone_scanner import AreaZoneScanner
+import base64
+
+@app.route("/api/scan/area_zones", methods=["POST"])
+def scan_area_zones():
+    """
+    Detect DANGER / SAFE zones for a user-defined area size.
+
+    Request JSON
+    ------------
+    {
+        "frame_b64"   : "<base64-encoded JPEG/PNG frame>",
+        "area_m2"     : 25.0,          // physical area in square metres
+        "ppm"         : 50.0,          // pixels per metre (calibration)
+        "threshold"   : 2.0,           // persons/m² danger threshold
+        "overlap"     : 0.5            // sliding-window overlap (0–1)
+    }
+
+    Response JSON
+    -------------
+    {
+        "status"        : "success",
+        "overall_status": "DANGER" | "SAFE",
+        "total_persons" : 12,
+        "area_m2"       : 25.0,
+        "window_px"     : [200, 200],
+        "threshold_count": 50,
+        "danger_zones"  : [{"x":…,"y":…,"w":…,"h":…,"count":…,"density":…}, …],
+        "safe_zones_count": 4,
+        "annotated_frame_b64": "<base64-encoded annotated JPEG>"
+    }
+    """
+    try:
+        data = request.get_json(force=True)
+
+        # ── Validate inputs ──────────────────────────────
+        if "frame_b64" not in data:
+            return jsonify({"error": "frame_b64 is required"}), 400
+        if "area_m2" not in data or float(data["area_m2"]) <= 0:
+            return jsonify({"error": "area_m2 must be a positive number"}), 400
+
+        area_m2   = float(data["area_m2"])
+        ppm       = float(data.get("ppm",       50.0))
+        threshold = float(data.get("threshold",  2.0))
+        overlap   = float(data.get("overlap",    0.5))
+
+        # ── Decode frame ─────────────────────────────────
+        img_bytes = base64.b64decode(data["frame_b64"])
+        img_arr   = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame     = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return jsonify({"error": "Could not decode frame image"}), 400
+
+        # ── Person detection ─────────────────────────────
+        if detector is None:
+            return jsonify({"error": "Models not initialised — call /api/health first"}), 503
+
+        count, boxes, annotated = detector.detect_people(frame)
+
+        # ── Zone scan ────────────────────────────────────
+        scanner = AreaZoneScanner(
+            area_m2=area_m2,
+            pixels_per_metre=ppm,
+            persons_per_m2_threshold=threshold,
+            window_overlap=overlap,
+            show_safe_zones=False,
+            show_moderate_zones=True,
+        )
+        result = scanner.scan_frame(frame, boxes)
+        annotated_out = scanner.draw(annotated, result)
+
+        # ── Encode annotated frame ────────────────────────
+        _, buf = cv2.imencode(".jpg", annotated_out, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        annotated_b64 = base64.b64encode(buf).decode("utf-8")
+
+        return jsonify({
+            "status"         : "success",
+            "overall_status" : result.overall_status,
+            "total_persons"  : result.total_persons,
+            "area_m2"        : result.area_m2,
+            "window_px"      : list(result.window_px),
+            "threshold_count": result.threshold_count,
+            "danger_zones"   : [
+                {
+                    "x": z.x, "y": z.y, "w": z.w, "h": z.h,
+                    "count": z.person_count,
+                    "density": round(z.density, 2),
+                }
+                for z in result.danger_zones
+            ],
+            "safe_zones_count"   : len(result.safe_zones),
+            "annotated_frame_b64": annotated_b64,
+        })
+
+    except Exception as e:
+        print(f"Error in scan_area_zones: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
 @app.errorhandler(404)
 def not_found(error):
     """Handle 404 errors"""
@@ -428,3 +531,4 @@ if __name__ == "__main__":
     print("=" * 80 + "\n")
     
     app.run(debug=True, host="0.0.0.0", port=5000)
+    
