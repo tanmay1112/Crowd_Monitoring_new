@@ -87,15 +87,15 @@ const DashboardSection = () => {
             <div>
               <h3 className="font-display font-semibold text-lg mb-4">Start Monitoring Now</h3>
               <p className="text-muted-foreground text-sm mb-6">
-                Ready to analyze crowd footage? Upload your video to the monitoring dashboard and get instant insights with our AI-powered analysis system.
+                Ready to analyze crowd footage? Go to the dashboard to view system status and then access the live camera monitoring.
               </p>
             </div>
             <Button
-              onClick={() => navigate("/monitor")}
+              onClick={() => navigate("/dashboard")}
               className="w-full flex items-center justify-center gap-2"
               size="lg"
             >
-              Go to Monitor Dashboard
+              Go to Dashboard
               <ArrowRight className="w-5 h-5" />
             </Button>
           </div>

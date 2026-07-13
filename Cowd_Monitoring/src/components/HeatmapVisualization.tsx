@@ -9,6 +9,10 @@ interface HeatmapProps {
   safeDensityThreshold?: number;
   warningDensityThreshold?: number;
   dangerDensityThreshold?: number;
+  frameWidth?: number;
+  frameHeight?: number;
+  heatmapData?: Float32Array;
+  roiMask?: Float32Array;
 }
 
 export const HeatmapVisualization: React.FC<HeatmapProps> = ({
@@ -19,8 +23,13 @@ export const HeatmapVisualization: React.FC<HeatmapProps> = ({
   safeDensityThreshold = 4,
   warningDensityThreshold = 8,
   dangerDensityThreshold = 12,
+  frameWidth = 1920,
+  frameHeight = 1080,
+  heatmapData,
+  roiMask,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const heatmapIntensityRef = useRef<Float32Array | null>(null);
 
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -29,60 +38,100 @@ export const HeatmapVisualization: React.FC<HeatmapProps> = ({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Set canvas size
-    canvas.width = canvas.offsetWidth;
-    canvas.height = canvas.offsetHeight;
+    // Create blank heatmap canvas with same resolution as ROI/video frame
+    canvas.width = frameWidth;
+    canvas.height = frameHeight;
 
-    // Clear canvas
-    ctx.fillStyle = "#f5f5f5";
+    // Clear canvas with black background
+    ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Safety thresholds: Safe < 4, Warning 4-8, Danger > 8
-    const SAFE_THRESHOLD = safeDensityThreshold;
-    const WARNING_THRESHOLD = warningDensityThreshold;
-    const DANGER_THRESHOLD = dangerDensityThreshold;
-    
-    // Calculate intensity relative to danger threshold
-    const normalizedDensity = Math.min(density / DANGER_THRESHOLD, 1);
+    // If heatmap data is provided, render it
+    if (heatmapData && heatmapData.length > 0) {
+      const imageData = ctx.createImageData(frameWidth, frameHeight);
+      const data = imageData.data;
 
-    // Create gradient based on density levels
-    const gradient = ctx.createLinearGradient(0, 0, canvas.width, 0);
+      // Check if heatmap data is RGB (thermal colored) or grayscale
+      const isRGB = heatmapData.length === frameWidth * frameHeight * 3;
 
-    // Color mapping: Green (Safe) -> Yellow (Warning) -> Red (Danger)
-    if (density < SAFE_THRESHOLD) {
-      // Safe zone: Green
-      gradient.addColorStop(0, "#00AA00");
-      gradient.addColorStop(normalizedDensity, "#00AA00");
-      gradient.addColorStop(1, "#CCFFCC");
-    } else if (density < WARNING_THRESHOLD) {
-      // Warning zone: Yellow transitioning to Orange
-      gradient.addColorStop(0, "#FFFF00");
-      gradient.addColorStop(normalizedDensity, "#FF8800");
-      gradient.addColorStop(1, "#FFDDCC");
+      if (isRGB) {
+        // Thermal colored RGB data from backend (OpenCV COLORMAP_JET)
+        for (let i = 0; i < frameWidth * frameHeight; i++) {
+          const pixelIndex = i * 4;
+          const rgbIndex = i * 3;
+          
+          // OpenCV returns BGR, convert to RGB
+          data[pixelIndex] = heatmapData[rgbIndex + 2];     // R
+          data[pixelIndex + 1] = heatmapData[rgbIndex + 1]; // G
+          data[pixelIndex + 2] = heatmapData[rgbIndex];     // B
+          
+          // Apply ROI mask if provided (black outside ROI)
+          if (roiMask && roiMask[i] === 0) {
+            data[pixelIndex] = 0;     // R
+            data[pixelIndex + 1] = 0; // G
+            data[pixelIndex + 2] = 0; // B
+          }
+          
+          data[pixelIndex + 3] = 255; // Alpha (fully opaque)
+        }
+      } else {
+        // Grayscale intensity data - apply thermal colormap manually
+        for (let i = 0; i < heatmapData.length; i++) {
+          const intensity = heatmapData[i] / 255.0; // Convert to 0-1 for color mapping
+          const pixelIndex = i * 4;
+
+          // Apply ROI mask if provided (black outside ROI)
+          if (roiMask && roiMask[i] === 0) {
+            data[pixelIndex] = 0;     // R
+            data[pixelIndex + 1] = 0; // G
+            data[pixelIndex + 2] = 0; // B
+            data[pixelIndex + 3] = 0; // Alpha (transparent)
+            continue;
+          }
+
+          // Thermal color mapping (blue -> green/yellow -> orange/red)
+          if (intensity < 0.25) {
+            // Low intensity: Blue to Cyan
+            const t = intensity / 0.25;
+            data[pixelIndex] = 0; // R
+            data[pixelIndex + 1] = Math.floor(100 + t * 155); // G
+            data[pixelIndex + 2] = 255; // B
+          } else if (intensity < 0.5) {
+            // Medium-low intensity: Cyan to Green
+            const t = (intensity - 0.25) / 0.25;
+            data[pixelIndex] = 0; // R
+            data[pixelIndex + 1] = 255; // G
+            data[pixelIndex + 2] = Math.floor(255 - t * 255); // B
+          } else if (intensity < 0.75) {
+            // Medium-high intensity: Green to Yellow
+            const t = (intensity - 0.5) / 0.25;
+            data[pixelIndex] = Math.floor(t * 255); // R
+            data[pixelIndex + 1] = 255; // G
+            data[pixelIndex + 2] = 0; // B
+          } else {
+            // High intensity: Yellow to Red
+            const t = (intensity - 0.75) / 0.25;
+            data[pixelIndex] = 255; // R
+            data[pixelIndex + 1] = Math.floor(255 - t * 255); // G
+            data[pixelIndex + 2] = 0; // B
+          }
+
+          data[pixelIndex + 3] = 255; // Alpha (fully opaque)
+        }
+      }
+
+      ctx.putImageData(imageData, 0, 0);
     } else {
-      // Danger zone: Red
-      gradient.addColorStop(0, "#FF0000");
-      gradient.addColorStop(Math.min(normalizedDensity, 1), "#FF0000");
-      gradient.addColorStop(1, "#FFCCCC");
+      // Display current density info when no heatmap data
+      ctx.fillStyle = "white";
+      ctx.font = "bold 16px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(`Heatmap Canvas: ${frameWidth}x${frameHeight}`, 10, 30);
+      ctx.fillText(`Current Density: ${density.toFixed(2)} p/m²`, 10, 50);
+      ctx.fillText(`Waiting for heatmap data...`, 10, 70);
     }
 
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, canvas.width * normalizedDensity, canvas.height);
-
-    // Add border
-    ctx.strokeStyle = "#ccc";
-    ctx.lineWidth = 2;
-    ctx.strokeRect(0, 0, canvas.width, canvas.height);
-
-    // Add text with density value and zone
-    const zoneLabel = density < SAFE_THRESHOLD ? "SAFE" : density < WARNING_THRESHOLD ? "WARNING" : "DANGER";
-    const textColor = density < SAFE_THRESHOLD ? "#006600" : density < WARNING_THRESHOLD ? "#666600" : "#660000";
-    
-    ctx.fillStyle = textColor;
-    ctx.font = "bold 14px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText(`${density.toFixed(2)} p/m² (${zoneLabel})`, canvas.width / 2, canvas.height / 2);
-  }, [density, maxDensity]);
+  }, [frameWidth, frameHeight, density, heatmapData, roiMask]);
 
   return (
     <Card className="w-full">
@@ -92,23 +141,17 @@ export const HeatmapVisualization: React.FC<HeatmapProps> = ({
         </CardTitle>
       </CardHeader>
       <CardContent>
-        <div className="w-full h-24 bg-gray-100 rounded">
-          <canvas ref={canvasRef} className="w-full h-full" />
+        <div className="w-full h-48 bg-gray-900 rounded overflow-hidden">
+          <canvas ref={canvasRef} className="w-full h-full object-contain" />
         </div>
         <div className="mt-3 space-y-2">
-          <p className="text-xs font-semibold text-gray-700">Custom Thresholds:</p>
-          <div className="grid grid-cols-3 gap-2 text-xs text-gray-600">
-            <div className="flex items-center gap-1">
-              <div className="w-4 h-4 bg-green-500 rounded"></div>
-              <span>Safe: &lt;{safeDensityThreshold}</span>
+          <p className="text-xs font-semibold text-gray-700">Heatmap Info:</p>
+          <div className="grid grid-cols-2 gap-2 text-xs text-gray-600">
+            <div>
+              <span className="font-medium">Resolution:</span> {frameWidth}x{frameHeight}
             </div>
-            <div className="flex items-center gap-1">
-              <div className="w-4 h-4 bg-yellow-500 rounded"></div>
-              <span>Warning: {warningDensityThreshold.toFixed(1)}</span>
-            </div>
-            <div className="flex items-center gap-1">
-              <div className="w-4 h-4 bg-red-500 rounded"></div>
-              <span>Danger: ≥{dangerDensityThreshold.toFixed(1)}</span>
+            <div>
+              <span className="font-medium">Density:</span> {density.toFixed(2)} p/m²
             </div>
           </div>
         </div>

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { AlertCircle, Play, Square } from "lucide-react";
 import api from "@/lib/api";
+import { useCameraContext } from "@/contexts/CameraContext";
 
 interface CameraMonitorBlockProps {
   cameraId: string;
@@ -46,9 +47,11 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
   onCameraChange,
   onStatsUpdate,
 }) => {
+  const { updateCameraFrame, updateCameraHeatmap, updateCameraStats, setCameraStreamStatus, setCameraStreamRef, getCamera } = useCameraContext();
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -115,6 +118,35 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
   const frameCountRef = useRef(0);
   const lastFrameTimeRef = useRef(Date.now());
 
+  // Restore stream on mount if camera is already active
+  useEffect(() => {
+    const cameraData = getCamera(cameraId);
+    console.log(`Checking camera ${cameraId} for stream restoration:`, cameraData?.streamStatus);
+    
+    if (cameraData && cameraData.streamStatus === 'active' && cameraData.videoStreamRef && videoRef.current) {
+      console.log(`Restoring stream for camera ${cameraIndex + 1} (${cameraLabel})`);
+      videoRef.current.srcObject = cameraData.videoStreamRef;
+      videoRef.current.muted = true;
+      
+      // Ensure video plays
+      videoRef.current.play().then(() => {
+        console.log('Restored video is playing');
+      }).catch(err => {
+        console.error('Error playing restored video:', err);
+      });
+      
+      setIsCameraActive(true);
+      processingRef.current = true;
+      frameCountRef.current = 0;
+      
+      videoRef.current.onloadedmetadata = () => {
+        console.log(`📹 Camera ${cameraIndex + 1} (${cameraLabel}) stream restored`);
+        console.log('Video dimensions:', videoRef.current.videoWidth, 'x', videoRef.current.videoHeight);
+        processFrames();
+      };
+    }
+  }, [cameraId, cameraIndex, cameraLabel, getCamera]);
+
   // Report stats to parent component
   useEffect(() => {
     if (onStatsUpdate && isCameraActive) {
@@ -127,37 +159,84 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
         warningDensityThreshold,
         dangerDensityThreshold,
       });
+      
+      // Calculate prediction based on density trend
+      const prediction = currentDensity > 2.5 ? 'Increasing' : currentDensity < 1.5 ? 'Decreasing' : 'Stable';
+      
+      // Update global camera context with stats
+      updateCameraStats(cameraId, {
+        crowdCount: currentCount,
+        density: currentDensity,
+        riskLevel: riskLevel,
+        fps: fps,
+        avgDensity: avgDensity,
+        maxDensity: maxDensity,
+        prediction: prediction,
+      });
     }
-  }, [currentDensity, currentCount, maxDensity, avgDensity, isCameraActive, safeDensityThreshold, warningDensityThreshold, dangerDensityThreshold, onStatsUpdate]);
+  }, [currentDensity, currentCount, maxDensity, avgDensity, isCameraActive, safeDensityThreshold, warningDensityThreshold, dangerDensityThreshold, onStatsUpdate, cameraId, riskLevel, fps, updateCameraStats]);
 
   // Start webcam for this camera
   const startCamera = async () => {
     try {
       setError(null);
+      console.log(`Starting camera ${cameraIndex + 1} (${cameraLabel})`);
+      console.log('Available cameras:', cameras);
+      console.log('Camera index:', cameraIndex);
+      
+      // Update global state to connecting
+      setCameraStreamStatus(cameraId, 'connecting');
+      
+      // Use the camera device ID from the cameras array based on cameraIndex
+      const actualDeviceId = cameras[cameraIndex]?.deviceId;
+      
+      console.log(`Using device ID:`, actualDeviceId);
+      
+      if (!actualDeviceId && cameras.length === 0) {
+        throw new Error('No cameras available. Please grant camera permissions.');
+      }
+      
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          deviceId: selectedCameraId ? { exact: selectedCameraId } : undefined,
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
+        video: actualDeviceId 
+          ? { deviceId: { exact: actualDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } },
       });
+
+      console.log('Stream obtained successfully');
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        videoRef.current.muted = true;
+        
+        // Ensure video plays
+        videoRef.current.play().then(() => {
+          console.log('Video is playing');
+        }).catch(err => {
+          console.error('Error playing video:', err);
+        });
+        
         setIsCameraActive(true);
         processingRef.current = true;
         frameCountRef.current = 0;
 
+        // Save stream reference to global context
+        setCameraStreamRef(cameraId, stream);
+
+        // Update global state to active
+        setCameraStreamStatus(cameraId, 'active');
+
         videoRef.current.onloadedmetadata = () => {
           console.log(`📹 Camera ${cameraIndex + 1} (${cameraLabel}) stream loaded`);
+          console.log('Video dimensions:', videoRef.current.videoWidth, 'x', videoRef.current.videoHeight);
           processFrames();
         };
       }
     } catch (err) {
-      setError(
-        `Camera access denied: ${err instanceof Error ? err.message : "Unknown error"}`
-      );
+      const errorMessage = `Camera access denied: ${err instanceof Error ? err.message : "Unknown error"}`;
+      setError(errorMessage);
       console.error("Camera error:", err);
+      // Update global state to error
+      setCameraStreamStatus(cameraId, 'error');
     }
   };
 
@@ -168,6 +247,12 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
       stream.getTracks().forEach((track) => track.stop());
       setIsCameraActive(false);
       processingRef.current = false;
+
+      // Update global state to idle (offline)
+      setCameraStreamStatus(cameraId, 'idle');
+      
+      // Clear stream reference from global context
+      setCameraStreamRef(cameraId, null);
 
       // Clear the display canvas to black
       if (displayCanvasRef.current) {
@@ -406,6 +491,9 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
 
               // Display annotated frame with detection boxes
               if (result.annotated_frame) {
+                // Update global camera context with latest frame
+                updateCameraFrame(cameraId, `data:image/jpeg;base64,${result.annotated_frame}`);
+                
                 const img = new Image();
                 img.onload = () => {
                   if (displayCtx) {
@@ -414,6 +502,83 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
                     displayCtx.drawImage(img, 0, 0, displayCanvas.width, displayCanvas.height);
                     // Draw grid overlay on top of annotated frame
                     drawGridOverlay(displayCtx, displayCanvas);
+                  }
+
+                  // Render heatmap on right panel synchronously
+                  const heatmapCanvas = heatmapCanvasRef.current;
+                  if (heatmapCanvas) {
+                    const heatmapCtx = heatmapCanvas.getContext('2d');
+                    if (heatmapCtx) {
+                      heatmapCanvas.width = displayCanvas.width;
+                      heatmapCanvas.height = displayCanvas.height;
+
+                      // Clear with black background
+                      heatmapCtx.fillStyle = "black";
+                      heatmapCtx.fillRect(0, 0, heatmapCanvas.width, heatmapCanvas.height);
+
+                      // Determine color based on current density
+                      let heatmapColor: string;
+                      if (currentDensity < safeDensityThreshold) {
+                        heatmapColor = 'rgba(34, 197, 94, 0.6)'; // Green for SAFE
+                      } else if (currentDensity < warningDensityThreshold) {
+                        heatmapColor = 'rgba(234, 179, 8, 0.6)'; // Yellow for WARNING
+                      } else {
+                        heatmapColor = 'rgba(239, 68, 68, 0.6)'; // Red for DANGER
+                      }
+
+                      // If person detection data is available, render people at their positions
+                      if (result.person_points && Array.isArray(result.person_points) && result.person_points.length > 0) {
+                        result.person_points.forEach((point: any) => {
+                          // Draw heatmap circle at person's position
+                          const x = point.x || point.x_center || 0;
+                          const y = point.y || point.y_center || 0;
+                          const radius = point.radius || 30;
+
+                          // Create gradient for heatmap effect
+                          const gradient = heatmapCtx.createRadialGradient(x, y, 0, x, y, radius);
+                          gradient.addColorStop(0, heatmapColor.replace('0.6', '0.8'));
+                          gradient.addColorStop(0.5, heatmapColor.replace('0.6', '0.4'));
+                          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+
+                          heatmapCtx.fillStyle = gradient;
+                          heatmapCtx.beginPath();
+                          heatmapCtx.arc(x, y, radius, 0, Math.PI * 2);
+                          heatmapCtx.fill();
+                        });
+                      } else if (result.heatmap_data) {
+                        // Fallback to backend heatmap if no person points
+                        // Update global camera context with heatmap
+                        updateCameraHeatmap(cameraId, `data:image/jpeg;base64,${result.heatmap_data}`);
+                        
+                        const heatmapImg = new Image();
+                        heatmapImg.onload = () => {
+                          heatmapCtx.drawImage(heatmapImg, 0, 0, heatmapCanvas.width, heatmapCanvas.height);
+                        };
+                        heatmapImg.src = `data:image/jpeg;base64,${result.heatmap_data}`;
+                      } else {
+                        // Show density info when no detection data
+                        heatmapCtx.fillStyle = "rgba(255, 255, 255, 0.5)";
+                        heatmapCtx.font = "14px sans-serif";
+                        heatmapCtx.textAlign = "center";
+                        heatmapCtx.fillText(`Density: ${currentDensity.toFixed(2)} p/m² | People: ${currentCount}`, heatmapCanvas.width / 2, heatmapCanvas.height / 2);
+                      }
+
+                      // Add density level indicator
+                      const densityLevel = currentDensity < safeDensityThreshold ? 'SAFE' :
+                                         currentDensity < warningDensityThreshold ? 'WARNING' : 'DANGER';
+                      const indicatorColor = currentDensity < safeDensityThreshold ? '#22c55e' :
+                                           currentDensity < warningDensityThreshold ? '#eab308' : '#ef4444';
+
+                      heatmapCtx.fillStyle = "rgba(0, 0, 0, 0.7)";
+                      heatmapCtx.fillRect(10, 10, 200, 50);
+                      heatmapCtx.fillStyle = indicatorColor;
+                      heatmapCtx.font = "bold 16px sans-serif";
+                      heatmapCtx.textAlign = "left";
+                      heatmapCtx.fillText(densityLevel, 20, 35);
+                      heatmapCtx.fillStyle = "white";
+                      heatmapCtx.font = "12px sans-serif";
+                      heatmapCtx.fillText(`${currentDensity.toFixed(2)} p/m²`, 20, 50);
+                    }
                   }
                 };
                 img.onerror = () => {
@@ -445,8 +610,8 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
         console.error("Frame processing error:", err);
       }
 
-      // Process next frame at ~15fps for smoother video
-      setTimeout(processFrame, 66);
+      // Process next frame at ~30fps for smoother video
+      setTimeout(processFrame, 33);
     };
 
     processFrame();
@@ -476,29 +641,57 @@ export const CameraMonitorBlock: React.FC<CameraMonitorBlockProps> = ({
         </CardTitle>
       </CardHeader>
       <CardContent className="p-4">
-        {/* Video Display */}
-        <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            className="hidden"
-          />
-          <canvas ref={canvasRef} className="hidden" />
-          <canvas ref={displayCanvasRef} className="w-full h-full" />
+        {/* Two Panel Display - Vertical Layout */}
+        <div className="grid grid-cols-1 gap-4">
+          {/* TOP PANEL: Original CCTV Feed with Bounding Boxes */}
+          <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full object-contain"
+            />
+            <canvas ref={canvasRef} className="hidden" />
+            <canvas ref={displayCanvasRef} className="hidden" />
 
-          
-          {!isCameraActive && (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/80">
-              <div className="text-center">
-                <AlertCircle className="w-12 h-12 mx-auto mb-4 text-gray-400" />
-                <p className="text-gray-300">Camera not active</p>
-                <p className="text-sm text-gray-400">
-                  Click "Start Camera" to begin streaming
-                </p>
-              </div>
+            <div className="absolute top-2 left-2 bg-black/70 px-2 py-1 rounded text-white text-xs font-medium">
+              CCTV Feed
             </div>
-          )}
+
+            {!isCameraActive && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/80">
+                <div className="text-center">
+                  <AlertCircle className="w-12 h-12 mx-auto mb-4 text-gray-400" />
+                  <p className="text-gray-300">Camera not active</p>
+                  <p className="text-sm text-gray-400">
+                    Click "Start Camera" to begin streaming
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* BOTTOM PANEL: Thermal Heatmap */}
+          <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
+            <canvas ref={heatmapCanvasRef} className="w-full h-full" />
+
+            <div className="absolute top-2 left-2 bg-black/70 px-2 py-1 rounded text-white text-xs font-medium">
+              Thermal Heatmap
+            </div>
+
+            {!isCameraActive && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/80">
+                <div className="text-center">
+                  <AlertCircle className="w-12 h-12 mx-auto mb-4 text-gray-400" />
+                  <p className="text-gray-300">Heatmap not active</p>
+                  <p className="text-sm text-gray-400">
+                    Start camera to enable heatmap
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Error Messages */}

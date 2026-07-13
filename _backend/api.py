@@ -19,6 +19,7 @@ sys.path.append(str(project_root))
 from models.yolo_detector import YOLODetector
 from models.density_calculator import DensityCalculator
 from models.arima_forecaster import ARIMAForecaster
+from models.heatmap_generator import HeatmapGenerator
 
 # Try to import LSTM but don't fail if TensorFlow is unavailable
 try:
@@ -40,6 +41,7 @@ CORS(app)  # Enable CORS for all routes
 # Initialize models (these will be loaded once on startup)
 detector = None
 density_calc = None
+heatmap_generator = None
 lstm_forecaster = None
 arima_forecaster = None
 alert_system = None
@@ -47,12 +49,13 @@ alert_system = None
 
 def initialize_models():
     """Initialize all ML models"""
-    global detector, density_calc, lstm_forecaster, arima_forecaster, alert_system
+    global detector, density_calc, heatmap_generator, lstm_forecaster, arima_forecaster, alert_system
     
     try:
         print("Initializing models...")
         detector = YOLODetector(model_name="yolov8n.pt", conf_threshold=0.5)
         density_calc = DensityCalculator(frame_width=1920, frame_height=1080)
+        heatmap_generator = HeatmapGenerator(frame_width=1920, frame_height=1080)
         
         # Only initialize LSTM if available
         if LSTM_AVAILABLE:
@@ -302,6 +305,73 @@ def detect_frame():
         frame_area = (width * height) / 1000000  # Convert to square meters
         density = crowd_count / frame_area if frame_area > 0 else 0
         
+        # Extract bottom-center points from detected people
+        person_points = []
+        for box in boxes:
+            # box format: [x1, y1, x2, y2, confidence, class_id]
+            x1, y1, x2, y2 = box[:4]
+            # Calculate bottom-center point
+            bottom_center_x = int((x1 + x2) / 2)
+            bottom_center_y = int(y2)  # Bottom of the box
+            person_points.append((bottom_center_x, bottom_center_y))
+        
+        # Apply ROI filtering (if ROI mask is provided)
+        roi_mask = data.get("roi_mask")
+        filtered_points = person_points
+        if roi_mask:
+            # Decode ROI mask if provided as base64
+            if isinstance(roi_mask, str):
+                if roi_mask.startswith("data:image"):
+                    roi_mask = roi_mask.split(",")[1]
+                mask_bytes = base64.b64decode(roi_mask)
+                mask_nparr = np.frombuffer(mask_bytes, np.uint8)
+                roi_mask = cv2.imdecode(mask_nparr, cv2.IMREAD_GRAYSCALE)
+            
+            # Filter points that are within ROI (mask value > 0)
+            if roi_mask is not None:
+                filtered_points = []
+                for x, y in person_points:
+                    if 0 <= y < roi_mask.shape[0] and 0 <= x < roi_mask.shape[1]:
+                        if roi_mask[y, x] > 0:
+                            filtered_points.append((x, y))
+        
+        # Generate Gaussian heatmap
+        if heatmap_generator:
+            # Update heatmap dimensions to match actual frame dimensions
+            heatmap_generator.update_frame_dimensions(width, height)
+            
+            # Reset heatmap for new frame
+            heatmap_generator.reset_heatmap()
+            
+            # Add Gaussian distributions for each detected person
+            if filtered_points:
+                heatmap_generator.add_multiple_gaussians(filtered_points, intensity=1.0)
+                print(f"Added {len(filtered_points)} person points to heatmap")
+            else:
+                print("No filtered points for heatmap generation")
+            
+            # Normalize heatmap to 0-255 range
+            heatmap_generator.normalize_heatmap()
+            
+            # Apply thermal colormap
+            thermal_heatmap = heatmap_generator.apply_thermal_colormap()
+            
+            # Apply ROI mask if provided
+            if roi_mask is not None:
+                thermal_heatmap = heatmap_generator.apply_roi_mask(roi_mask, thermal_heatmap)
+            
+            # Convert thermal heatmap to base64
+            ret, buffer = cv2.imencode('.jpg', thermal_heatmap)
+            if ret:
+                heatmap_base64 = base64.b64encode(buffer).decode('utf-8')
+                print(f"Generated heatmap data, size: {len(heatmap_base64)} bytes")
+            else:
+                heatmap_base64 = None
+                print("Failed to encode heatmap")
+        else:
+            heatmap_base64 = None
+            print("Heatmap generator not initialized")
+        
         # Add overlay stats to frame
         overlay_frame = annotated_frame.copy()
         
@@ -365,7 +435,9 @@ def detect_frame():
             "frame_height": height,
             "frame_area_m2": float(frame_area),
             "annotated_frame": frame_base64,
-            "zone": risk_text
+            "heatmap_data": heatmap_base64,
+            "zone": risk_text,
+            "person_points": len(filtered_points)
         })
     
     except Exception as e:

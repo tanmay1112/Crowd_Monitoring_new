@@ -7,7 +7,6 @@ import { Label } from "@/components/ui/label";
 import { AlertCircle, Plus, Minus } from "lucide-react";
 import api from "@/lib/api";
 import { CameraMonitorBlock } from "./CameraMonitorBlock";
-import { HeatmapVisualization } from "./HeatmapVisualization";
 
 interface CameraSlot {
   id: string;
@@ -67,22 +66,26 @@ export const MonitorDashboard: React.FC = () => {
   useEffect(() => {
     const getCameras = async () => {
       try {
+        console.log('Enumerating cameras...');
         const devices = await navigator.mediaDevices.enumerateDevices();
         const videoInputs = devices.filter((device) => device.kind === "videoinput");
+
+        console.log(`Found ${videoInputs.length} video input devices:`, videoInputs);
 
         if (videoInputs.length > 0) {
           const cameraList = videoInputs.map((device) => ({
             deviceId: device.deviceId,
-            label: device.label || `Camera`,
+            label: device.label || `Camera ${videoInputs.indexOf(device) + 1}`,
           }));
           setCameras(cameraList);
-          console.log(`📷 Found ${videoInputs.length} camera(s)`);
-
-          // Initialize with first camera
-          setNumCameras(Math.min(1, videoInputs.length));
+          console.log(`📷 Found ${videoInputs.length} camera(s):`, cameraList);
+        } else {
+          console.warn('No video input devices found');
+          setError('No cameras detected. Please check your camera permissions.');
         }
       } catch (err) {
         console.error("Error enumerating cameras:", err);
+        setError("Could not access camera devices. Please grant camera permissions.");
       }
     };
 
@@ -115,6 +118,13 @@ export const MonitorDashboard: React.FC = () => {
     if (numCameras > 1) {
       setNumCameras(numCameras - 1);
     }
+  };
+
+  // Map slot IDs to global context camera IDs
+  const getCameraIdForSlot = (slotId: string) => {
+    const slotIndex = parseInt(slotId.split("-")[1]);
+    const cameraIds = ['CAM001', 'CAM002', 'CAM003', 'CAM004'];
+    return cameraIds[slotIndex] || `CAM00${slotIndex + 1}`;
   };
 
   const handleStatsUpdate = (cameraId: string, stats: any) => {
@@ -426,7 +436,7 @@ export const MonitorDashboard: React.FC = () => {
             {cameraSlots.map((slot) => (
               <CameraMonitorBlock
                 key={slot.id}
-                cameraId={slot.cameraId}
+                cameraId={getCameraIdForSlot(slot.id)}
                 cameraLabel={slot.cameraLabel}
                 cameraIndex={parseInt(slot.id.split("-")[1])}
                 cameras={cameras}
@@ -436,31 +446,6 @@ export const MonitorDashboard: React.FC = () => {
                 gridDimensions={gridDimensions}
                 dangerStatus={dangerStatus}
                 onStatsUpdate={(stats) => handleStatsUpdate(slot.id, stats)}
-              />
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Heatmap Section */}
-      {isConnected && cameraSlots.length > 0 && (
-        <div>
-          <h2 className="text-2xl font-bold mb-4">Crowd Density Heatmaps</h2>
-          <div className={`grid gap-6 ${
-            cameraSlots.length === 1 ? "grid-cols-1" :
-            cameraSlots.length === 2 ? "grid-cols-1 lg:grid-cols-2" :
-            "grid-cols-1 lg:grid-cols-3"
-          }`}>
-            {cameraSlots.map((slot, index) => (
-              <HeatmapVisualization
-                key={`heatmap-${slot.id}`}
-                cameraIndex={index}
-                cameraLabel={slot.cameraLabel}
-                density={cameraStats[slot.id]?.density || 0}
-                maxDensity={8}
-                safeDensityThreshold={cameraStats[slot.id]?.safeDensityThreshold || 4}
-                warningDensityThreshold={cameraStats[slot.id]?.warningDensityThreshold || 8}
-                dangerDensityThreshold={cameraStats[slot.id]?.dangerDensityThreshold || 12}
               />
             ))}
           </div>
